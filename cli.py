@@ -2,9 +2,11 @@ import argparse
 import sys
 import os
 
-from document_ingestion import IngestionPipeline
-from vector_store import VectorStoreManager
-from rag_pipeline import RAGPipeline
+from src.document_ingestion import IngestionPipeline
+from src.vector_store import VectorStoreManager
+from src.rag_pipeline import RAGPipeline
+sys.path.append(os.path.join(os.path.dirname(__file__), 'src'))
+
 
 def initialize_system(data_path: str, db_path: str, force_reingest: bool = False, llm_model: str = "gpt-3.5-turbo", use_local: bool = False, local_model: str = "llama3") -> RAGPipeline:
     """
@@ -22,11 +24,16 @@ def initialize_system(data_path: str, db_path: str, force_reingest: bool = False
         print("Creating embeddings and vector store...")
         vector_store = vector_manager.create_vector_store(docs)
     else:
-        print("Loading existing vector database...")
+        print("Loading existing vector database and documents...")
         vector_store = vector_manager.load_vector_store()
         
-    print("Initializing LLM Pipeline...")
-    rag = RAGPipeline(vector_store=vector_store, llm_model=llm_model, use_local=use_local, local_model=local_model)
+        # For BM25 to work properly on load, we still need the original documents available.
+        # Ideally, BM25 indices should be cached as well, but for simplicity we re-ingest the text.
+        pipeline = IngestionPipeline(file_path=data_path)
+        docs = pipeline.run()
+        
+    print("Initializing Hybrid Search LLM Pipeline...")
+    rag = RAGPipeline(vector_store=vector_store, all_docs=docs, llm_model=llm_model, use_local=use_local, local_model=local_model)
     return rag
 
 def interactive_loop(rag: RAGPipeline):

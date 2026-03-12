@@ -9,6 +9,10 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_openai import ChatOpenAI
 from langchain_ollama import ChatOllama
 from langchain_chroma import Chroma
+from langchain_community.retrievers import BM25Retriever
+from langchain_classic.retrievers import EnsembleRetriever
+from langchain_classic.retrievers.contextual_compression import ContextualCompressionRetriever
+from langchain_classic.retrievers.document_compressors import FlashrankRerank
 
 # Configure logging
 logging.basicConfig(
@@ -23,22 +27,45 @@ class RAGPipeline:
     Retrieval-Augmented Generation (RAG) system for question answering
     using enterprise documents.
     """
-    def __init__(self, vector_store: Chroma, llm_model: str = "gpt-3.5-turbo", use_local: bool = False, local_model: str = "llama3"):
+    def __init__(self, vector_store: Chroma, all_docs: List[Any], llm_model: str = "gpt-3.5-turbo", use_local: bool = False, local_model: str = "llama3"):
         """
-        Initializes the RAG System.
+        Initializes the RAG System with Hybrid Search and Reranking.
         
         Args:
-            vector_store: An initialized Chroma vector store to be used as a retriever.
+            vector_store: An initialized Chroma vector store to be used as a dense retriever.
+            all_docs: The full list of chunked documents to initialize the BM25 sparse retriever.
             llm_model: The LLM model name to construct answers. Default is OpenAI's gpt-3.5-turbo.
             use_local: If True, uses a local Ollama model instead of OpenAI.
             local_model: The local Ollama model to use. Default is llama3.
         """
         load_dotenv()
 
-        # Initialize the retriever from the vector store
-        # k=3 retrieves the top 3 most relevant chunk contexts
-        logger.info("Initializing vector store retriever (k=3)")
-        self.retriever = vector_store.as_retriever(search_kwargs={"k": 3})
+        # 1. Initialize Dense Retriever (Chroma)
+        # We retrieve more chunks than we need (e.g., k=10) because the reranker will filter them down
+        logger.info("Initializing vector store dense retriever (k=10)")
+        dense_retriever = vector_store.as_retriever(search_kwargs={"k": 10})
+        
+        # 2. Initialize Sparse Retriever (BM25 for exact keyword matching)
+        logger.info("Initializing BM25 sparse retriever (k=10)")
+        sparse_retriever = BM25Retriever.from_documents(all_docs)
+        sparse_retriever.k = 10
+        
+        # 3. Create Hybrid Retriever (Ensemble of Dense + Sparse)
+        # Weights: 50% vector similarity, 50% keyword similarity
+        logger.info("Creating Hybrid Ensemble Retriever")
+        ensemble_retriever = EnsembleRetriever(
+            retrievers=[dense_retriever, sparse_retriever], 
+            weights=[0.5, 0.5]
+        )
+        
+        # 4. Add a Reranking layer (Flashrank)
+        # This takes the combined top results and accurately scores them, returning the absolute best k=3
+        logger.info("Initializing Flashrank Compressor (k=3)")
+        compressor = FlashrankRerank(top_n=3)
+        self.retriever = ContextualCompressionRetriever(
+            base_compressor=compressor, 
+            base_retriever=ensemble_retriever
+        )
         
         # Initialize the LLM
         if use_local:
@@ -145,7 +172,7 @@ if __name__ == "__main__":
         vector_store = vector_manager.create_vector_store(docs)
     
     # Initialize the RAG pipeline
-    rag = RAGPipeline(vector_store=vector_store)
+    rag = RAGPipeline(vector_store=vector_store, all_docs=docs)
     
     # Try a sample question
     query = "What did MarketAxess say about X-Pro use among their power users?"
